@@ -3,17 +3,25 @@
 // the host's H.264 and Opus itself with WebCodecs. Wire format in
 // docs/protocol.md.
 //
-// Video frames are drawn to a canvas whose captureStream() feeds the page's
-// <video>, so input mapping, the host cursor check, fullscreen and pointer
-// lock work exactly as with WebRTC.
-// ponytail: the canvas hop costs about one frame; Chrome's
-// MediaStreamTrackGenerator avoids it, but Firefox has no equivalent yet.
+// Decoded frames feed the page's <video> as a MediaStream track, so input
+// mapping, the host cursor check, fullscreen and pointer lock work exactly as
+// with WebRTC. Chrome writes frames straight into a MediaStreamTrackGenerator.
+// Firefox has none, so frames go through a canvas whose captureStream(0) track
+// is told about each frame with requestFrame(). The canvas is never in the
+// document, and a detached canvas never repaints, so waiting for a repaint
+// would deliver only the first frame.
 
 const VIDEO = 1, AUDIO = 2;
-const MAX_DECODE_QUEUE = 2; // frames waiting in the decoder before we skip to a keyframe
+// Frames waiting in the decoder before we skip to a keyframe. TCP through a
+// proxy delivers frames in bursts, and a burst briefly counts as a backlog,
+// so allow about 130 ms at 60 fps.
+const MAX_DECODE_QUEUE = 8;
 const AUDIO_LEAD = 0.02, AUDIO_MAX_AHEAD = 0.1; // seconds
 
 type ControlMessage = { type: string; [k: string]: unknown };
+
+// Chrome-only (MediaStreamTrack Insertable Streams); not in TypeScript's DOM types.
+declare const MediaStreamTrackGenerator: { new (init: { kind: "video" }): MediaStreamTrack & { writable: WritableStream<VideoFrame> } } | undefined;
 
 export class WsStream {
   readonly stream: MediaStream;
@@ -30,6 +38,8 @@ export class WsStream {
   private closed = false;
   private canvas = document.createElement("canvas");
   private g = this.canvas.getContext("2d", { alpha: false })!;
+  private capture?: CanvasCaptureMediaStreamTrack;
+  private writer?: WritableStreamDefaultWriter<VideoFrame>;
   private decoder?: VideoDecoder;
   private codec = "";
   private waitKey = true;
@@ -39,7 +49,14 @@ export class WsStream {
   private nextAudio = 0;
 
   constructor(request: object) {
-    this.stream = this.canvas.captureStream();
+    if (typeof MediaStreamTrackGenerator !== "undefined") {
+      const gen = new MediaStreamTrackGenerator({ kind: "video" });
+      this.writer = gen.writable.getWriter();
+      this.stream = new MediaStream([gen]);
+    } else {
+      this.stream = this.canvas.captureStream(0);
+      this.capture = this.stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack;
+    }
     this.adec = new AudioDecoder({ output: (d) => this.playAudio(d), error: (e) => console.warn("tack: audio decoder", e) });
     this.adec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
 
@@ -95,7 +112,8 @@ export class WsStream {
     }
     const d = this.decoder;
     if (!d || d.state !== "configured" || (this.waitKey && !key)) { this.framesDropped++; return; }
-    if (d.decodeQueueSize > MAX_DECODE_QUEUE) { this.skipToKeyframe(); this.framesDropped++; return; }
+    // A keyframe always goes in: it is what the skip is waiting for.
+    if (!key && d.decodeQueueSize > MAX_DECODE_QUEUE) { this.skipToKeyframe(); this.framesDropped++; return; }
     this.waitKey = false;
     d.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: pts, data }));
   }
@@ -127,13 +145,21 @@ export class WsStream {
   }
 
   private draw(f: VideoFrame) {
+    this.framesDecoded++;
+    if (this.writer) {
+      // Writing closes the frame. Drop it instead of queueing behind a slow
+      // sink: held frames would starve the decoder's frame pool.
+      if ((this.writer.desiredSize ?? 1) <= 0) f.close();
+      else this.writer.write(f).catch(() => f.close());
+      return;
+    }
     if (this.canvas.width !== f.displayWidth || this.canvas.height !== f.displayHeight) {
       this.canvas.width = f.displayWidth;
       this.canvas.height = f.displayHeight;
     }
     this.g.drawImage(f, 0, 0);
     f.close();
-    this.framesDecoded++;
+    this.capture?.requestFrame();
   }
 
   // Play each 5 ms packet as soon as possible; skip ahead if the queue grows

@@ -48,7 +48,7 @@ The handshake needs the session cookie and an `Origin` whose host matches `Host`
   - Binary `0x01 flags:u8 pts_us:u64be <Annex B frame>` carries video. Flags bit 0 means IDR.
   - Binary `0x02 <Opus packet>` carries 5 ms of stereo audio.
 - The bridge queues at most 16 media messages. A full queue drops the video frame, and Moonlight then skips to the next IDR, so the browser never decodes past a gap. Dropped audio is just lost.
-- The browser decodes with WebCodecs and draws video onto a canvas whose `captureStream()` feeds the page's `<video>`. If the decoder falls more than 2 frames behind or errors, it drops frames until the next keyframe and requests one.
+- The browser decodes with WebCodecs. Chrome writes decoded frames into a `MediaStreamTrackGenerator` that feeds the page's `<video>`. Firefox draws them onto a detached canvas and calls `requestFrame()` on its `captureStream(0)` track after each frame, because a detached canvas never repaints. If more than 8 frames are waiting to decode, or the decoder errors, the page drops delta frames until the next keyframe and requests one. Keyframes are always decoded.
 - A socket that closes after `started` counts as a dropped connection: the page resumes within the 30 s window.
 
 ## Media
